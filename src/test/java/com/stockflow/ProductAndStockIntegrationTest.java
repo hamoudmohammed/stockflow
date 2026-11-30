@@ -1,5 +1,6 @@
 package com.stockflow;
 
+import com.stockflow.order.OrderRepository;
 import com.stockflow.product.ProductRepository;
 import com.stockflow.stock.StockRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -32,6 +33,9 @@ class ProductAndStockIntegrationTest {
 	private ObjectMapper objectMapper;
 
 	@Autowired
+	private OrderRepository orderRepository;
+
+	@Autowired
 	private StockRepository stockRepository;
 
 	@Autowired
@@ -39,6 +43,7 @@ class ProductAndStockIntegrationTest {
 
 	@BeforeEach
 	void cleanDatabase() {
+		orderRepository.deleteAll();
 		stockRepository.deleteAll();
 		productRepository.deleteAll();
 	}
