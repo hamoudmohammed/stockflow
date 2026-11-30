@@ -1,0 +1,123 @@
+package com.stockflow.order;
+
+import com.stockflow.product.Product;
+import com.stockflow.product.ProductNotFoundException;
+import com.stockflow.product.ProductRepository;
+import com.stockflow.stock.Stock;
+import com.stockflow.stock.StockRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+
+@Service
+public class OrderService {
+
+	private final OrderRepository orderRepository;
+	private final ProductRepository productRepository;
+	private final StockRepository stockRepository;
+
+	public OrderService(
+			OrderRepository orderRepository,
+			ProductRepository productRepository,
+			StockRepository stockRepository
+	) {
+		this.orderRepository = orderRepository;
+		this.productRepository = productRepository;
+		this.stockRepository = stockRepository;
+	}
+
+	public record OrderItemCommand(Long productId, int quantity) {
+	}
+
+	@Transactional
+	public Order createOrder(String idempotencyKey, List<OrderItemCommand> itemCommands) {
+		if (idempotencyKey == null || idempotencyKey.isBlank()) {
+			throw new IllegalArgumentException("idempotencyKey must not be blank");
+		}
+		if (itemCommands == null || itemCommands.isEmpty()) {
+			throw new IllegalArgumentException("Order must contain at least one item");
+		}
+
+		Optional<Order> existing = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
+		if (existing.isPresent()) {
+			return existing.get();
+		}
+
+		Set<Long> seenProductIds = new HashSet<>();
+		for (OrderItemCommand command : itemCommands) {
+			if (command.productId() == null) {
+				throw new IllegalArgumentException("productId must not be null");
+			}
+			if (command.quantity() <= 0) {
+				throw new IllegalArgumentException("quantity must be positive");
+			}
+			if (!seenProductIds.add(command.productId())) {
+				throw new IllegalArgumentException("Duplicate productId in order: " + command.productId());
+			}
+		}
+
+		List<OrderItemCommand> sortedCommands = itemCommands.stream()
+				.sorted(Comparator.comparing(OrderItemCommand::productId))
+				.toList();
+
+		Order order = new Order(idempotencyKey);
+		for (OrderItemCommand command : sortedCommands) {
+			Product product = productRepository.findById(command.productId())
+					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
+			Stock stock = stockRepository.findById(command.productId())
+					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
+
+			if (stock.getQuantity() < command.quantity()) {
+				throw new InsufficientStockException(
+						command.productId(),
+						command.quantity(),
+						stock.getQuantity()
+				);
+			}
+
+			stock.reserve(command.quantity());
+			order.addItem(product, command.quantity());
+		}
+
+		return orderRepository.saveAndFlush(order);
+	}
+
+	@Transactional(readOnly = true)
+	public Order getOrder(Long orderId) {
+		return orderRepository.findByIdWithItems(orderId)
+				.orElseThrow(() -> new OrderNotFoundException(orderId));
+	}
+
+	@Transactional
+	public Order confirmOrder(Long orderId) {
+		Order order = orderRepository.findByIdWithItems(orderId)
+				.orElseThrow(() -> new OrderNotFoundException(orderId));
+		order.confirm();
+		return order;
+	}
+
+	@Transactional
+	public Order cancelOrder(Long orderId) {
+		Order order = orderRepository.findByIdWithItems(orderId)
+				.orElseThrow(() -> new OrderNotFoundException(orderId));
+		order.cancel();
+
+		List<OrderItem> sortedItems = order.getItems().stream()
+				.sorted(Comparator.comparing(item -> item.getProduct().getId()))
+				.toList();
+
+		for (OrderItem item : sortedItems) {
+			Long productId = item.getProduct().getId();
+			Stock stock = stockRepository.findById(productId)
+					.orElseThrow(() -> new ProductNotFoundException(productId));
+			stock.release(item.getQuantity());
+		}
+
+		return order;
+	}
+}
