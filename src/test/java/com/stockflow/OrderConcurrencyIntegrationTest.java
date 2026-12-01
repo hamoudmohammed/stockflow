@@ -1,0 +1,132 @@
+package com.stockflow;
+
+import com.stockflow.order.InsufficientStockException;
+import com.stockflow.order.OrderRepository;
+import com.stockflow.order.OrderService;
+import com.stockflow.order.OrderService.OrderItemCommand;
+import com.stockflow.product.Product;
+import com.stockflow.product.ProductRepository;
+import com.stockflow.product.ProductService;
+import com.stockflow.stock.StockRepository;
+import com.stockflow.stock.StockService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
+
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@Import(TestcontainersConfiguration.class)
+@SpringBootTest
+class OrderConcurrencyIntegrationTest {
+
+	private static final Logger log = LoggerFactory.getLogger(OrderConcurrencyIntegrationTest.class);
+
+	@Autowired
+	private ProductService productService;
+
+	@Autowired
+	private StockService stockService;
+
+	@Autowired
+	private OrderService orderService;
+
+	@Autowired
+	private OrderRepository orderRepository;
+
+	@Autowired
+	private StockRepository stockRepository;
+
+	@Autowired
+	private ProductRepository productRepository;
+
+	@BeforeEach
+	void cleanDatabase() {
+		orderRepository.deleteAll();
+		stockRepository.deleteAll();
+		productRepository.deleteAll();
+	}
+
+	@Test
+	void concurrentOrdersNeverOversellAvailableStock() throws InterruptedException {
+		int initialStock = 10;
+		int concurrentRequests = 100;
+		int threadPoolSize = 32;
+
+		Product product = productService.createProduct("CONC-SKU-1", "Limited GPU", new BigDecimal("999.99"));
+		stockService.receiveStock(product.getId(), initialStock);
+
+		ExecutorService executor = Executors.newFixedThreadPool(threadPoolSize);
+		CountDownLatch readyLatch = new CountDownLatch(threadPoolSize);
+		CountDownLatch startLatch = new CountDownLatch(1);
+		CountDownLatch doneLatch = new CountDownLatch(concurrentRequests);
+
+		AtomicInteger succeeded = new AtomicInteger();
+		AtomicInteger insufficientStock = new AtomicInteger();
+		AtomicInteger optimisticLockFailures = new AtomicInteger();
+		AtomicInteger otherFailures = new AtomicInteger();
+
+		long startNanos = System.nanoTime();
+		for (int i = 0; i < concurrentRequests; i++) {
+			final int index = i;
+			executor.submit(() -> {
+				readyLatch.countDown();
+				try {
+					startLatch.await();
+					orderService.createOrder(
+							"conc-order-" + index,
+							List.of(new OrderItemCommand(product.getId(), 1))
+					);
+					succeeded.incrementAndGet();
+				} catch (InsufficientStockException e) {
+					insufficientStock.incrementAndGet();
+				} catch (ObjectOptimisticLockingFailureException e) {
+					optimisticLockFailures.incrementAndGet();
+				} catch (Exception e) {
+					otherFailures.incrementAndGet();
+					log.warn("Unexpected error during concurrent order {}: {}", index, e.getMessage());
+				} finally {
+					doneLatch.countDown();
+				}
+			});
+		}
+
+		assertThat(readyLatch.await(10, TimeUnit.SECONDS)).isTrue();
+		startLatch.countDown();
+		assertThat(doneLatch.await(30, TimeUnit.SECONDS)).isTrue();
+		executor.shutdownNow();
+
+		long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+		int finalStock = stockService.getStock(product.getId()).getQuantity();
+
+		log.info(
+				"Concurrency test finished in {} ms | succeeded={} | insufficientStock={} | optimisticLockFailures={} | otherFailures={} | finalStock={}",
+				elapsedMs,
+				succeeded.get(),
+				insufficientStock.get(),
+				optimisticLockFailures.get(),
+				otherFailures.get(),
+				finalStock
+		);
+
+		assertThat(otherFailures.get()).isZero();
+		assertThat(finalStock).isGreaterThanOrEqualTo(0);
+		assertThat(succeeded.get()).isLessThanOrEqualTo(initialStock);
+		assertThat(succeeded.get() + finalStock).isEqualTo(initialStock);
+		assertThat(orderRepository.count()).isEqualTo(succeeded.get());
+		assertThat(succeeded.get() + insufficientStock.get() + optimisticLockFailures.get())
+				.isEqualTo(concurrentRequests);
+	}
+}
