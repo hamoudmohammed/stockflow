@@ -122,11 +122,61 @@ class OrderConcurrencyIntegrationTest {
 		);
 
 		assertThat(otherFailures.get()).isZero();
-		assertThat(finalStock).isGreaterThanOrEqualTo(0);
-		assertThat(succeeded.get()).isLessThanOrEqualTo(initialStock);
-		assertThat(succeeded.get() + finalStock).isEqualTo(initialStock);
-		assertThat(orderRepository.count()).isEqualTo(succeeded.get());
-		assertThat(succeeded.get() + insufficientStock.get() + optimisticLockFailures.get())
-				.isEqualTo(concurrentRequests);
+		assertThat(optimisticLockFailures.get()).isZero();
+		assertThat(succeeded.get()).isEqualTo(initialStock);
+		assertThat(insufficientStock.get()).isEqualTo(concurrentRequests - initialStock);
+		assertThat(finalStock).isZero();
+		assertThat(orderRepository.count()).isEqualTo(initialStock);
+	}
+
+	@Test
+	void concurrentMultiItemOrdersInOppositeOrderDoNotDeadlock() throws InterruptedException {
+		int initialStock = 20;
+		int concurrentRequests = 20;
+		int threadPoolSize = 16;
+
+		Product p1 = productService.createProduct("DL-SKU-1", "CPU", new BigDecimal("400.00"));
+		Product p2 = productService.createProduct("DL-SKU-2", "Motherboard", new BigDecimal("250.00"));
+		stockService.receiveStock(p1.getId(), initialStock);
+		stockService.receiveStock(p2.getId(), initialStock);
+
+		ExecutorService executor = Executors.newFixedThreadPool(threadPoolSize);
+		CountDownLatch readyLatch = new CountDownLatch(threadPoolSize);
+		CountDownLatch startLatch = new CountDownLatch(1);
+		CountDownLatch doneLatch = new CountDownLatch(concurrentRequests);
+
+		AtomicInteger succeeded = new AtomicInteger();
+		AtomicInteger failures = new AtomicInteger();
+
+		for (int i = 0; i < concurrentRequests; i++) {
+			final int index = i;
+			List<OrderItemCommand> items = (index % 2 == 0)
+					? List.of(new OrderItemCommand(p1.getId(), 1), new OrderItemCommand(p2.getId(), 1))
+					: List.of(new OrderItemCommand(p2.getId(), 1), new OrderItemCommand(p1.getId(), 1));
+
+			executor.submit(() -> {
+				readyLatch.countDown();
+				try {
+					startLatch.await();
+					orderService.createOrder("dl-order-" + index, items);
+					succeeded.incrementAndGet();
+				} catch (Exception e) {
+					failures.incrementAndGet();
+					log.warn("Unexpected error during multi-item concurrent order {}: {}", index, e.getMessage());
+				} finally {
+					doneLatch.countDown();
+				}
+			});
+		}
+
+		assertThat(readyLatch.await(10, TimeUnit.SECONDS)).isTrue();
+		startLatch.countDown();
+		assertThat(doneLatch.await(30, TimeUnit.SECONDS)).isTrue();
+		executor.shutdownNow();
+
+		assertThat(failures.get()).isZero();
+		assertThat(succeeded.get()).isEqualTo(concurrentRequests);
+		assertThat(stockService.getStock(p1.getId()).getQuantity()).isZero();
+		assertThat(stockService.getStock(p2.getId()).getQuantity()).isZero();
 	}
 }

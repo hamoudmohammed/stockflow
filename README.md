@@ -68,7 +68,7 @@ stateDiagram-v2
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | 1. No Concurrency Control (`@Transactional` only) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
 | 2. Optimistic Locking (`@Version` + retries) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 3. Pessimistic Locking (`PESSIMISTIC_WRITE`) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| 3. Pessimistic Locking (`PESSIMISTIC_WRITE`) | 1272 ms | 10 | 90 | 0 | No |
 | 4. Atomic SQL Update *(optional)* | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
 
 ---

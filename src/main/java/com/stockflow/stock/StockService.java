@@ -21,7 +21,7 @@ public class StockService {
 
 	@Transactional
 	public Stock receiveStock(Long productId, int quantity) {
-		Stock stock = stockRepository.findById(productId)
+		Stock stock = stockRepository.findByIdForUpdate(productId)
 				.orElseThrow(() -> new ProductNotFoundException(productId));
 		stock.receive(quantity);
 		return stock;

@@ -69,7 +69,7 @@ public class OrderService {
 		for (OrderItemCommand command : sortedCommands) {
 			Product product = productRepository.findById(command.productId())
 					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
-			Stock stock = stockRepository.findById(command.productId())
+			Stock stock = stockRepository.findByIdForUpdate(command.productId())
 					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
 
 			if (stock.getQuantity() < command.quantity()) {
@@ -113,7 +113,7 @@ public class OrderService {
 
 		for (OrderItem item : sortedItems) {
 			Long productId = item.getProduct().getId();
-			Stock stock = stockRepository.findById(productId)
+			Stock stock = stockRepository.findByIdForUpdate(productId)
 					.orElseThrow(() -> new ProductNotFoundException(productId));
 			stock.release(item.getQuantity());
 		}
