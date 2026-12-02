@@ -1,9 +1,12 @@
 package com.stockflow;
 
 import com.stockflow.order.InsufficientStockException;
+import com.stockflow.order.InvalidOrderStateTransitionException;
+import com.stockflow.order.Order;
 import com.stockflow.order.OrderRepository;
 import com.stockflow.order.OrderService;
 import com.stockflow.order.OrderService.OrderItemCommand;
+import com.stockflow.order.OrderStatus;
 import com.stockflow.product.Product;
 import com.stockflow.product.ProductRepository;
 import com.stockflow.product.ProductService;
@@ -178,5 +181,59 @@ class OrderConcurrencyIntegrationTest {
 		assertThat(succeeded.get()).isEqualTo(concurrentRequests);
 		assertThat(stockService.getStock(p1.getId()).getQuantity()).isZero();
 		assertThat(stockService.getStock(p2.getId()).getQuantity()).isZero();
+	}
+
+	@Test
+	void concurrentCancelRequestsRestoreStockExactlyOnce() throws InterruptedException {
+		int initialStock = 10;
+		int orderQuantity = 4;
+		int concurrentRequests = 16;
+
+		Product product = productService.createProduct("CANCEL-SKU-1", "SSD 2TB", new BigDecimal("199.99"));
+		stockService.receiveStock(product.getId(), initialStock);
+
+		Order order = orderService.createOrder(
+				"cancel-conc-order-1",
+				List.of(new OrderItemCommand(product.getId(), orderQuantity))
+		);
+		assertThat(stockService.getStock(product.getId()).getQuantity()).isEqualTo(initialStock - orderQuantity);
+
+		ExecutorService executor = Executors.newFixedThreadPool(concurrentRequests);
+		CountDownLatch readyLatch = new CountDownLatch(concurrentRequests);
+		CountDownLatch startLatch = new CountDownLatch(1);
+		CountDownLatch doneLatch = new CountDownLatch(concurrentRequests);
+
+		AtomicInteger succeeded = new AtomicInteger();
+		AtomicInteger invalidTransitions = new AtomicInteger();
+		AtomicInteger otherFailures = new AtomicInteger();
+
+		for (int i = 0; i < concurrentRequests; i++) {
+			executor.submit(() -> {
+				readyLatch.countDown();
+				try {
+					startLatch.await();
+					orderService.cancelOrder(order.getId());
+					succeeded.incrementAndGet();
+				} catch (InvalidOrderStateTransitionException e) {
+					invalidTransitions.incrementAndGet();
+				} catch (Exception e) {
+					otherFailures.incrementAndGet();
+					log.warn("Unexpected error during concurrent cancel: {}", e.getMessage());
+				} finally {
+					doneLatch.countDown();
+				}
+			});
+		}
+
+		assertThat(readyLatch.await(10, TimeUnit.SECONDS)).isTrue();
+		startLatch.countDown();
+		assertThat(doneLatch.await(30, TimeUnit.SECONDS)).isTrue();
+		executor.shutdownNow();
+
+		assertThat(otherFailures.get()).isZero();
+		assertThat(succeeded.get()).isEqualTo(1);
+		assertThat(invalidTransitions.get()).isEqualTo(concurrentRequests - 1);
+		assertThat(orderService.getOrder(order.getId()).getStatus()).isEqualTo(OrderStatus.CANCELLED);
+		assertThat(stockService.getStock(product.getId()).getQuantity()).isEqualTo(initialStock);
 	}
 }

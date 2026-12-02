@@ -95,6 +95,8 @@ public class OrderService {
 
 	@Transactional
 	public Order confirmOrder(Long orderId) {
+		orderRepository.findByIdForUpdate(orderId)
+				.orElseThrow(() -> new OrderNotFoundException(orderId));
 		Order order = orderRepository.findByIdWithItems(orderId)
 				.orElseThrow(() -> new OrderNotFoundException(orderId));
 		order.confirm();
@@ -103,6 +105,8 @@ public class OrderService {
 
 	@Transactional
 	public Order cancelOrder(Long orderId) {
+		orderRepository.findByIdForUpdate(orderId)
+				.orElseThrow(() -> new OrderNotFoundException(orderId));
 		Order order = orderRepository.findByIdWithItems(orderId)
 				.orElseThrow(() -> new OrderNotFoundException(orderId));
 		order.cancel();
