@@ -5,8 +5,10 @@ import com.stockflow.product.ProductNotFoundException;
 import com.stockflow.product.ProductRepository;
 import com.stockflow.stock.Stock;
 import com.stockflow.stock.StockRepository;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.Comparator;
 import java.util.HashSet;
@@ -20,32 +22,29 @@ public class OrderService {
 	private final OrderRepository orderRepository;
 	private final ProductRepository productRepository;
 	private final StockRepository stockRepository;
+	private final TransactionTemplate transactionTemplate;
 
 	public OrderService(
 			OrderRepository orderRepository,
 			ProductRepository productRepository,
-			StockRepository stockRepository
+			StockRepository stockRepository,
+			TransactionTemplate transactionTemplate
 	) {
 		this.orderRepository = orderRepository;
 		this.productRepository = productRepository;
 		this.stockRepository = stockRepository;
+		this.transactionTemplate = transactionTemplate;
 	}
 
 	public record OrderItemCommand(Long productId, int quantity) {
 	}
 
-	@Transactional
 	public Order createOrder(String idempotencyKey, List<OrderItemCommand> itemCommands) {
 		if (idempotencyKey == null || idempotencyKey.isBlank()) {
 			throw new IllegalArgumentException("idempotencyKey must not be blank");
 		}
 		if (itemCommands == null || itemCommands.isEmpty()) {
 			throw new IllegalArgumentException("Order must contain at least one item");
-		}
-
-		Optional<Order> existing = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
-		if (existing.isPresent()) {
-			return existing.get();
 		}
 
 		Set<Long> seenProductIds = new HashSet<>();
@@ -65,6 +64,20 @@ public class OrderService {
 				.sorted(Comparator.comparing(OrderItemCommand::productId))
 				.toList();
 
+		try {
+			return transactionTemplate.execute(status -> createOrderInTransaction(idempotencyKey, sortedCommands));
+		} catch (DataIntegrityViolationException ex) {
+			return orderRepository.findByIdempotencyKeyWithItems(idempotencyKey)
+					.orElseThrow(() -> ex);
+		}
+	}
+
+	private Order createOrderInTransaction(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
+		Optional<Order> existing = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
+		if (existing.isPresent()) {
+			return existing.get();
+		}
+
 		Order order = new Order(idempotencyKey);
 		for (OrderItemCommand command : sortedCommands) {
 			Product product = productRepository.findById(command.productId())
@@ -73,6 +86,10 @@ public class OrderService {
 					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
 
 			if (stock.getQuantity() < command.quantity()) {
+				Optional<Order> createdConcurrently = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
+				if (createdConcurrently.isPresent()) {
+					return createdConcurrently.get();
+				}
 				throw new InsufficientStockException(
 						command.productId(),
 						command.quantity(),

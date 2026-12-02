@@ -23,6 +23,8 @@ import org.springframework.orm.ObjectOptimisticLockingFailureException;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -235,5 +237,53 @@ class OrderConcurrencyIntegrationTest {
 		assertThat(invalidTransitions.get()).isEqualTo(concurrentRequests - 1);
 		assertThat(orderService.getOrder(order.getId()).getStatus()).isEqualTo(OrderStatus.CANCELLED);
 		assertThat(stockService.getStock(product.getId()).getQuantity()).isEqualTo(initialStock);
+	}
+
+	@Test
+	void concurrentDuplicateIdempotencyKeysCreateSingleOrderAndReserveStockOnce() throws InterruptedException {
+		int initialStock = 10;
+		int orderQuantity = 3;
+		int concurrentRequests = 16;
+		String sharedIdempotencyKey = "idem-concurrent-key-1";
+
+		Product product = productService.createProduct("IDEM-SKU-1", "Mechanical Keyboard", new BigDecimal("149.99"));
+		stockService.receiveStock(product.getId(), initialStock);
+
+		ExecutorService executor = Executors.newFixedThreadPool(concurrentRequests);
+		CountDownLatch readyLatch = new CountDownLatch(concurrentRequests);
+		CountDownLatch startLatch = new CountDownLatch(1);
+		CountDownLatch doneLatch = new CountDownLatch(concurrentRequests);
+
+		Set<Long> returnedOrderIds = ConcurrentHashMap.newKeySet();
+		AtomicInteger failures = new AtomicInteger();
+
+		for (int i = 0; i < concurrentRequests; i++) {
+			executor.submit(() -> {
+				readyLatch.countDown();
+				try {
+					startLatch.await();
+					Order order = orderService.createOrder(
+							sharedIdempotencyKey,
+							List.of(new OrderItemCommand(product.getId(), orderQuantity))
+					);
+					returnedOrderIds.add(order.getId());
+				} catch (Exception e) {
+					failures.incrementAndGet();
+					log.warn("Unexpected error during concurrent idempotent order: {}", e.getMessage());
+				} finally {
+					doneLatch.countDown();
+				}
+			});
+		}
+
+		assertThat(readyLatch.await(10, TimeUnit.SECONDS)).isTrue();
+		startLatch.countDown();
+		assertThat(doneLatch.await(30, TimeUnit.SECONDS)).isTrue();
+		executor.shutdownNow();
+
+		assertThat(failures.get()).isZero();
+		assertThat(returnedOrderIds).hasSize(1);
+		assertThat(orderRepository.count()).isEqualTo(1);
+		assertThat(stockService.getStock(product.getId()).getQuantity()).isEqualTo(initialStock - orderQuantity);
 	}
 }
