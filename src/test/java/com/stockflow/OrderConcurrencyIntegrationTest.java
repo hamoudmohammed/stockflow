@@ -286,4 +286,142 @@ class OrderConcurrencyIntegrationTest {
 		assertThat(orderRepository.count()).isEqualTo(1);
 		assertThat(stockService.getStock(product.getId()).getQuantity()).isEqualTo(initialStock - orderQuantity);
 	}
+
+	@Test
+	void optimisticLockingWithRetriesNeverOversellsAvailableStock() throws InterruptedException {
+		int initialStock = 10;
+		int concurrentRequests = 100;
+		int threadPoolSize = 32;
+		int maxRetries = 25;
+
+		Product product = productService.createProduct("OPT-SKU-1", "Limited GPU (Optimistic)", new BigDecimal("999.99"));
+		stockService.receiveStock(product.getId(), initialStock);
+
+		ExecutorService executor = Executors.newFixedThreadPool(threadPoolSize);
+		CountDownLatch readyLatch = new CountDownLatch(threadPoolSize);
+		CountDownLatch startLatch = new CountDownLatch(1);
+		CountDownLatch doneLatch = new CountDownLatch(concurrentRequests);
+
+		AtomicInteger succeeded = new AtomicInteger();
+		AtomicInteger insufficientStock = new AtomicInteger();
+		AtomicInteger optimisticLockFailures = new AtomicInteger();
+		AtomicInteger otherFailures = new AtomicInteger();
+
+		long startNanos = System.nanoTime();
+		for (int i = 0; i < concurrentRequests; i++) {
+			final int index = i;
+			executor.submit(() -> {
+				readyLatch.countDown();
+				try {
+					startLatch.await();
+					orderService.createOrderWithOptimisticLocking(
+							"opt-order-" + index,
+							List.of(new OrderItemCommand(product.getId(), 1)),
+							maxRetries
+					);
+					succeeded.incrementAndGet();
+				} catch (InsufficientStockException e) {
+					insufficientStock.incrementAndGet();
+				} catch (ObjectOptimisticLockingFailureException e) {
+					optimisticLockFailures.incrementAndGet();
+				} catch (Exception e) {
+					otherFailures.incrementAndGet();
+					log.warn("Unexpected error during optimistic concurrent order {}: {}", index, e.getMessage());
+				} finally {
+					doneLatch.countDown();
+				}
+			});
+		}
+
+		assertThat(readyLatch.await(10, TimeUnit.SECONDS)).isTrue();
+		startLatch.countDown();
+		assertThat(doneLatch.await(30, TimeUnit.SECONDS)).isTrue();
+		executor.shutdownNow();
+
+		long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+		int finalStock = stockService.getStock(product.getId()).getQuantity();
+
+		log.info(
+				"Optimistic locking (maxRetries={}) finished in {} ms | succeeded={} | insufficientStock={} | optimisticLockFailures={} | otherFailures={} | finalStock={}",
+				maxRetries,
+				elapsedMs,
+				succeeded.get(),
+				insufficientStock.get(),
+				optimisticLockFailures.get(),
+				otherFailures.get(),
+				finalStock
+		);
+
+		assertThat(otherFailures.get()).isZero();
+		assertThat(optimisticLockFailures.get()).isZero();
+		assertThat(succeeded.get()).isEqualTo(initialStock);
+		assertThat(insufficientStock.get()).isEqualTo(concurrentRequests - initialStock);
+		assertThat(finalStock).isZero();
+		assertThat(orderRepository.count()).isEqualTo(initialStock);
+	}
+
+	@Test
+	void atomicSqlUpdateNeverOversellsAvailableStock() throws InterruptedException {
+		int initialStock = 10;
+		int concurrentRequests = 100;
+		int threadPoolSize = 32;
+
+		Product product = productService.createProduct("ATOM-SKU-1", "Limited GPU (Atomic)", new BigDecimal("999.99"));
+		stockService.receiveStock(product.getId(), initialStock);
+
+		ExecutorService executor = Executors.newFixedThreadPool(threadPoolSize);
+		CountDownLatch readyLatch = new CountDownLatch(threadPoolSize);
+		CountDownLatch startLatch = new CountDownLatch(1);
+		CountDownLatch doneLatch = new CountDownLatch(concurrentRequests);
+
+		AtomicInteger succeeded = new AtomicInteger();
+		AtomicInteger insufficientStock = new AtomicInteger();
+		AtomicInteger otherFailures = new AtomicInteger();
+
+		long startNanos = System.nanoTime();
+		for (int i = 0; i < concurrentRequests; i++) {
+			final int index = i;
+			executor.submit(() -> {
+				readyLatch.countDown();
+				try {
+					startLatch.await();
+					orderService.createOrderWithAtomicUpdate(
+							"atom-order-" + index,
+							List.of(new OrderItemCommand(product.getId(), 1))
+					);
+					succeeded.incrementAndGet();
+				} catch (InsufficientStockException e) {
+					insufficientStock.incrementAndGet();
+				} catch (Exception e) {
+					otherFailures.incrementAndGet();
+					log.warn("Unexpected error during atomic concurrent order {}: {}", index, e.getMessage());
+				} finally {
+					doneLatch.countDown();
+				}
+			});
+		}
+
+		assertThat(readyLatch.await(10, TimeUnit.SECONDS)).isTrue();
+		startLatch.countDown();
+		assertThat(doneLatch.await(30, TimeUnit.SECONDS)).isTrue();
+		executor.shutdownNow();
+
+		long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+		int finalStock = stockService.getStock(product.getId()).getQuantity();
+
+		log.info(
+				"Atomic SQL update finished in {} ms | succeeded={} | insufficientStock={} | otherFailures={} | finalStock={}",
+				elapsedMs,
+				succeeded.get(),
+				insufficientStock.get(),
+				otherFailures.get(),
+				finalStock
+		);
+
+		assertThat(otherFailures.get()).isZero();
+		assertThat(succeeded.get()).isEqualTo(initialStock);
+		assertThat(insufficientStock.get()).isEqualTo(concurrentRequests - initialStock);
+		assertThat(finalStock).isZero();
+		assertThat(orderRepository.count()).isEqualTo(initialStock);
+	}
 }

@@ -6,6 +6,7 @@ import com.stockflow.product.ProductRepository;
 import com.stockflow.stock.Stock;
 import com.stockflow.stock.StockRepository;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -40,6 +41,52 @@ public class OrderService {
 	}
 
 	public Order createOrder(String idempotencyKey, List<OrderItemCommand> itemCommands) {
+		List<OrderItemCommand> sortedCommands = validateAndSort(idempotencyKey, itemCommands);
+
+		try {
+			return transactionTemplate.execute(status -> createOrderWithPessimisticLock(idempotencyKey, sortedCommands));
+		} catch (DataIntegrityViolationException ex) {
+			return orderRepository.findByIdempotencyKeyWithItems(idempotencyKey)
+					.orElseThrow(() -> ex);
+		}
+	}
+
+	public Order createOrderWithOptimisticLocking(
+			String idempotencyKey,
+			List<OrderItemCommand> itemCommands,
+			int maxRetries
+	) {
+		if (maxRetries < 1) {
+			throw new IllegalArgumentException("maxRetries must be at least 1");
+		}
+		List<OrderItemCommand> sortedCommands = validateAndSort(idempotencyKey, itemCommands);
+
+		ObjectOptimisticLockingFailureException lastFailure = null;
+		for (int attempt = 1; attempt <= maxRetries; attempt++) {
+			try {
+				return transactionTemplate.execute(status -> createOrderOptimistically(idempotencyKey, sortedCommands));
+			} catch (ObjectOptimisticLockingFailureException ex) {
+				lastFailure = ex;
+			} catch (DataIntegrityViolationException ex) {
+				return orderRepository.findByIdempotencyKeyWithItems(idempotencyKey)
+						.orElseThrow(() -> ex);
+			}
+		}
+		throw lastFailure;
+	}
+
+	public Order createOrderWithAtomicUpdate(String idempotencyKey, List<OrderItemCommand> itemCommands) {
+		List<OrderItemCommand> sortedCommands = validateAndSort(idempotencyKey, itemCommands);
+
+		try {
+			return transactionTemplate.execute(status -> createOrderAtomically(idempotencyKey, sortedCommands));
+		} catch (DataIntegrityViolationException ex) {
+			return orderRepository.findByIdempotencyKeyWithItems(idempotencyKey)
+					.orElseThrow(() -> ex);
+		}
+	}
+
+	private List<OrderItemCommand> validateAndSort(String idempotencyKey, List<OrderItemCommand> itemCommands) {
 		if (idempotencyKey == null || idempotencyKey.isBlank()) {
 			throw new IllegalArgumentException("idempotencyKey must not be blank");
 		}
@@ -60,19 +107,12 @@ public class OrderService {
 			}
 		}
 
-		List<OrderItemCommand> sortedCommands = itemCommands.stream()
+		return itemCommands.stream()
 				.sorted(Comparator.comparing(OrderItemCommand::productId))
 				.toList();
-
-		try {
-			return transactionTemplate.execute(status -> createOrderInTransaction(idempotencyKey, sortedCommands));
-		} catch (DataIntegrityViolationException ex) {
-			return orderRepository.findByIdempotencyKeyWithItems(idempotencyKey)
-					.orElseThrow(() -> ex);
-		}
 	}
 
-	private Order createOrderInTransaction(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
+	private Order createOrderWithPessimisticLock(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
 		Optional<Order> existing = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
 		if (existing.isPresent()) {
 			return existing.get();
@@ -98,6 +138,70 @@ public class OrderService {
 			}
 
 			stock.reserve(command.quantity());
+			order.addItem(product, command.quantity());
+		}
+
+		return orderRepository.saveAndFlush(order);
+	}
+
+	private Order createOrderOptimistically(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
+		Optional<Order> existing = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
+		if (existing.isPresent()) {
+			return existing.get();
+		}
+
+		Order order = new Order(idempotencyKey);
+		for (OrderItemCommand command : sortedCommands) {
+			Product product = productRepository.findById(command.productId())
+					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
+			Stock stock = stockRepository.findById(command.productId())
+					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
+
+			if (stock.getQuantity() < command.quantity()) {
+				Optional<Order> createdConcurrently = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
+				if (createdConcurrently.isPresent()) {
+					return createdConcurrently.get();
+				}
+				throw new InsufficientStockException(
+						command.productId(),
+						command.quantity(),
+						stock.getQuantity()
+				);
+			}
+
+			stock.reserve(command.quantity());
+			order.addItem(product, command.quantity());
+		}
+
+		return orderRepository.saveAndFlush(order);
+	}
+
+	private Order createOrderAtomically(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
+		Optional<Order> existing = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
+		if (existing.isPresent()) {
+			return existing.get();
+		}
+
+		Order order = new Order(idempotencyKey);
+		for (OrderItemCommand command : sortedCommands) {
+			Product product = productRepository.findById(command.productId())
+					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
+
+			int updatedRows = stockRepository.reserveStockAtomically(command.productId(), command.quantity());
+			if (updatedRows == 0) {
+				Optional<Order> createdConcurrently = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
+				if (createdConcurrently.isPresent()) {
+					return createdConcurrently.get();
+				}
+				Stock stock = stockRepository.findById(command.productId())
+						.orElseThrow(() -> new ProductNotFoundException(command.productId()));
+				throw new InsufficientStockException(
+						command.productId(),
+						command.quantity(),
+						stock.getQuantity()
+				);
+			}
+
 			order.addItem(product, command.quantity());
 		}
 

@@ -62,14 +62,13 @@ stateDiagram-v2
 
 ## Concurrency Experiment (10 Units vs. 100 Concurrent Orders)
 
-> *In progress — real measurements will be recorded here once the concurrency benchmark tests are completed.*
+> Measured against **PostgreSQL 16** (Testcontainers) with 100 concurrent requests across 32 threads competing for 10 units of a single product (`OrderConcurrencyIntegrationTest`).
 
 | Strategy | Execution Time | Succeeded (Expected: 10) | Rejected (Expected: 90) | Final Stock (Expected: 0) | Overselling? |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| 1. No Concurrency Control (`@Transactional` only) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 2. Optimistic Locking (`@Version` + retries) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 3. Pessimistic Locking (`PESSIMISTIC_WRITE`) | 1272 ms | 10 | 90 | 0 | No |
-| 4. Atomic SQL Update *(optional)* | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| 1. Optimistic Locking (`@Version` + retries, `maxRetries=25`) | 1091 ms | 10 | 90 | 0 | No |
+| 2. Pessimistic Locking (`PESSIMISTIC_WRITE`) *(default)* | 881 ms | 10 | 90 | 0 | No |
+| 3. Atomic SQL Update (`UPDATE ... WHERE quantity >= :qty`) | 1528 ms | 10 | 90 | 0 | No |
 
 ---
 
