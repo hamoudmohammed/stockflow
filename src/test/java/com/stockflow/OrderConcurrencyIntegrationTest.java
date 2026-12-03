@@ -10,6 +10,8 @@ import com.stockflow.order.OrderStatus;
 import com.stockflow.product.Product;
 import com.stockflow.product.ProductRepository;
 import com.stockflow.product.ProductService;
+import com.stockflow.stock.StockMovement;
+import com.stockflow.stock.StockMovementRepository;
 import com.stockflow.stock.StockRepository;
 import com.stockflow.stock.StockService;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,6 +51,9 @@ class OrderConcurrencyIntegrationTest {
 	private OrderService orderService;
 
 	@Autowired
+	private StockMovementRepository stockMovementRepository;
+
+	@Autowired
 	private OrderRepository orderRepository;
 
 	@Autowired
@@ -59,6 +64,7 @@ class OrderConcurrencyIntegrationTest {
 
 	@BeforeEach
 	void cleanDatabase() {
+		stockMovementRepository.deleteAll();
 		orderRepository.deleteAll();
 		stockRepository.deleteAll();
 		productRepository.deleteAll();
@@ -132,6 +138,10 @@ class OrderConcurrencyIntegrationTest {
 		assertThat(insufficientStock.get()).isEqualTo(concurrentRequests - initialStock);
 		assertThat(finalStock).isZero();
 		assertThat(orderRepository.count()).isEqualTo(initialStock);
+
+		List<StockMovement> movements = stockMovementRepository.findByProductIdOrderByCreatedAtAscIdAsc(product.getId());
+		assertThat(movements).hasSize(initialStock + 1);
+		assertThat(movements.stream().mapToInt(StockMovement::getQuantityDelta).sum()).isEqualTo(finalStock);
 	}
 
 	@Test
@@ -358,6 +368,10 @@ class OrderConcurrencyIntegrationTest {
 		assertThat(insufficientStock.get()).isEqualTo(concurrentRequests - initialStock);
 		assertThat(finalStock).isZero();
 		assertThat(orderRepository.count()).isEqualTo(initialStock);
+
+		List<StockMovement> movements = stockMovementRepository.findByProductIdOrderByCreatedAtAscIdAsc(product.getId());
+		assertThat(movements).hasSize(initialStock + 1);
+		assertThat(movements.stream().mapToInt(StockMovement::getQuantityDelta).sum()).isEqualTo(finalStock);
 	}
 
 	@Test
@@ -423,5 +437,9 @@ class OrderConcurrencyIntegrationTest {
 		assertThat(insufficientStock.get()).isEqualTo(concurrentRequests - initialStock);
 		assertThat(finalStock).isZero();
 		assertThat(orderRepository.count()).isEqualTo(initialStock);
+
+		List<StockMovement> movements = stockMovementRepository.findByProductIdOrderByCreatedAtAscIdAsc(product.getId());
+		assertThat(movements).hasSize(initialStock + 1);
+		assertThat(movements.stream().mapToInt(StockMovement::getQuantityDelta).sum()).isEqualTo(finalStock);
 	}
 }

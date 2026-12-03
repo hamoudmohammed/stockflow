@@ -2,6 +2,7 @@ package com.stockflow;
 
 import com.stockflow.order.OrderRepository;
 import com.stockflow.product.ProductRepository;
+import com.stockflow.stock.StockMovementRepository;
 import com.stockflow.stock.StockRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -33,6 +34,9 @@ class ProductAndStockIntegrationTest {
 	private ObjectMapper objectMapper;
 
 	@Autowired
+	private StockMovementRepository stockMovementRepository;
+
+	@Autowired
 	private OrderRepository orderRepository;
 
 	@Autowired
@@ -43,6 +47,7 @@ class ProductAndStockIntegrationTest {
 
 	@BeforeEach
 	void cleanDatabase() {
+		stockMovementRepository.deleteAll();
 		orderRepository.deleteAll();
 		stockRepository.deleteAll();
 		productRepository.deleteAll();
@@ -172,6 +177,43 @@ class ProductAndStockIntegrationTest {
 									"quantity": 5
 								}
 								"""))
+				.andExpect(status().isNotFound())
+				.andExpect(jsonPath("$.title").value("Product Not Found"));
+	}
+
+	@Test
+	void getStockMovementsReturnsReceivedHistoryAndNotFoundForUnknownProduct() throws Exception {
+		long productId = createProduct("SKU-MOV", "NVMe SSD", "119.00");
+
+		mockMvc.perform(post("/stock/{id}/receive", productId)
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("""
+								{
+									"quantity": 12
+								}
+								"""))
+				.andExpect(status().isOk());
+
+		mockMvc.perform(post("/stock/{id}/receive", productId)
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("""
+								{
+									"quantity": 8
+								}
+								"""))
+				.andExpect(status().isOk());
+
+		mockMvc.perform(get("/stock/{id}/movements", productId))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$", hasSize(2)))
+				.andExpect(jsonPath("$[0].type").value("RECEIVED"))
+				.andExpect(jsonPath("$[0].quantityDelta").value(12))
+				.andExpect(jsonPath("$[0].orderId").isEmpty())
+				.andExpect(jsonPath("$[1].type").value("RECEIVED"))
+				.andExpect(jsonPath("$[1].quantityDelta").value(8))
+				.andExpect(jsonPath("$[1].orderId").isEmpty());
+
+		mockMvc.perform(get("/stock/{id}/movements", 999999L))
 				.andExpect(status().isNotFound())
 				.andExpect(jsonPath("$.title").value("Product Not Found"));
 	}

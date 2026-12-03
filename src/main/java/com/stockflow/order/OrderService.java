@@ -4,6 +4,8 @@ import com.stockflow.product.Product;
 import com.stockflow.product.ProductNotFoundException;
 import com.stockflow.product.ProductRepository;
 import com.stockflow.stock.Stock;
+import com.stockflow.stock.StockMovement;
+import com.stockflow.stock.StockMovementRepository;
 import com.stockflow.stock.StockRepository;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
@@ -23,17 +25,20 @@ public class OrderService {
 	private final OrderRepository orderRepository;
 	private final ProductRepository productRepository;
 	private final StockRepository stockRepository;
+	private final StockMovementRepository stockMovementRepository;
 	private final TransactionTemplate transactionTemplate;
 
 	public OrderService(
 			OrderRepository orderRepository,
 			ProductRepository productRepository,
 			StockRepository stockRepository,
+			StockMovementRepository stockMovementRepository,
 			TransactionTemplate transactionTemplate
 	) {
 		this.orderRepository = orderRepository;
 		this.productRepository = productRepository;
 		this.stockRepository = stockRepository;
+		this.stockMovementRepository = stockMovementRepository;
 		this.transactionTemplate = transactionTemplate;
 	}
 
@@ -141,7 +146,9 @@ public class OrderService {
 			order.addItem(product, command.quantity());
 		}
 
-		return orderRepository.saveAndFlush(order);
+		Order savedOrder = orderRepository.saveAndFlush(order);
+		recordReservedMovements(savedOrder, sortedCommands);
+		return savedOrder;
 	}
 
 	private Order createOrderOptimistically(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
@@ -173,7 +180,9 @@ public class OrderService {
 			order.addItem(product, command.quantity());
 		}
 
-		return orderRepository.saveAndFlush(order);
+		Order savedOrder = orderRepository.saveAndFlush(order);
+		recordReservedMovements(savedOrder, sortedCommands);
+		return savedOrder;
 	}
 
 	private Order createOrderAtomically(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
@@ -205,7 +214,16 @@ public class OrderService {
 			order.addItem(product, command.quantity());
 		}
 
-		return orderRepository.saveAndFlush(order);
+		Order savedOrder = orderRepository.saveAndFlush(order);
+		recordReservedMovements(savedOrder, sortedCommands);
+		return savedOrder;
+	}
+
+	private void recordReservedMovements(Order savedOrder, List<OrderItemCommand> sortedCommands) {
+		List<StockMovement> movements = sortedCommands.stream()
+				.map(command -> StockMovement.reserved(command.productId(), savedOrder.getId(), command.quantity()))
+				.toList();
+		stockMovementRepository.saveAll(movements);
 	}
 
 	@Transactional(readOnly = true)
@@ -241,6 +259,7 @@ public class OrderService {
 			Stock stock = stockRepository.findByIdForUpdate(productId)
 					.orElseThrow(() -> new ProductNotFoundException(productId));
 			stock.release(item.getQuantity());
+			stockMovementRepository.save(StockMovement.released(productId, order.getId(), item.getQuantity()));
 		}
 
 		return order;

@@ -2,6 +2,8 @@ package com.stockflow;
 
 import com.stockflow.order.OrderRepository;
 import com.stockflow.product.ProductRepository;
+import com.stockflow.stock.StockMovement;
+import com.stockflow.stock.StockMovementRepository;
 import com.stockflow.stock.StockRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -15,6 +17,7 @@ import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -33,6 +36,9 @@ class OrderIntegrationTest {
 	private ObjectMapper objectMapper;
 
 	@Autowired
+	private StockMovementRepository stockMovementRepository;
+
+	@Autowired
 	private OrderRepository orderRepository;
 
 	@Autowired
@@ -43,6 +49,7 @@ class OrderIntegrationTest {
 
 	@BeforeEach
 	void cleanDatabase() {
+		stockMovementRepository.deleteAll();
 		orderRepository.deleteAll();
 		stockRepository.deleteAll();
 		productRepository.deleteAll();
@@ -196,6 +203,76 @@ class OrderIntegrationTest {
 		mockMvc.perform(get("/orders/{id}", 999999L))
 				.andExpect(status().isNotFound())
 				.andExpect(jsonPath("$.title").value("Order Not Found"));
+	}
+
+	@Test
+	void stockMovementsTrackReceiveReserveCancelAndMatchCurrentStock() throws Exception {
+		long p1 = createProductWithStock("MOV-ORD-1", "Dock", "150.00", 10);
+
+		MvcResult created = mockMvc.perform(post("/orders")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("""
+								{
+									"idempotencyKey": "mov-order-1",
+									"items": [
+										{ "productId": %d, "quantity": 4 }
+									]
+								}
+								""".formatted(p1)))
+				.andExpect(status().isCreated())
+				.andReturn();
+
+		long orderId = extractId(created);
+
+		mockMvc.perform(post("/orders/{id}/cancel", orderId))
+				.andExpect(status().isOk());
+
+		mockMvc.perform(get("/stock/{id}/movements", p1))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$", hasSize(3)))
+				.andExpect(jsonPath("$[0].type").value("RECEIVED"))
+				.andExpect(jsonPath("$[0].quantityDelta").value(10))
+				.andExpect(jsonPath("$[0].orderId").isEmpty())
+				.andExpect(jsonPath("$[1].type").value("RESERVED"))
+				.andExpect(jsonPath("$[1].quantityDelta").value(-4))
+				.andExpect(jsonPath("$[1].orderId").value(orderId))
+				.andExpect(jsonPath("$[2].type").value("RELEASED"))
+				.andExpect(jsonPath("$[2].quantityDelta").value(4))
+				.andExpect(jsonPath("$[2].orderId").value(orderId));
+
+		int ledgerSum = stockMovementRepository.findByProductIdOrderByCreatedAtAscIdAsc(p1).stream()
+				.mapToInt(StockMovement::getQuantityDelta)
+				.sum();
+		assertThat(ledgerSum).isEqualTo(10);
+	}
+
+	@Test
+	void failedOrderRollsBackStockMovementsToo() throws Exception {
+		long p1 = createProductWithStock("MOV-RB-1", "Speaker", "75.00", 10);
+		long p2 = createProductWithStock("MOV-RB-2", "Mic", "60.00", 1);
+
+		mockMvc.perform(post("/orders")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("""
+								{
+									"idempotencyKey": "mov-rollback-1",
+									"items": [
+										{ "productId": %d, "quantity": 3 },
+										{ "productId": %d, "quantity": 5 }
+									]
+								}
+								""".formatted(p1, p2)))
+				.andExpect(status().isConflict());
+
+		mockMvc.perform(get("/stock/{id}/movements", p1))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$", hasSize(1)))
+				.andExpect(jsonPath("$[0].type").value("RECEIVED"));
+
+		mockMvc.perform(get("/stock/{id}/movements", p2))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$", hasSize(1)))
+				.andExpect(jsonPath("$[0].type").value("RECEIVED"));
 	}
 
 	private long createProductWithStock(String sku, String name, String price, int quantity) throws Exception {
