@@ -13,11 +13,16 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 @Service
 public class OrderService {
@@ -47,11 +52,15 @@ public class OrderService {
 
 	public Order createOrder(String idempotencyKey, List<OrderItemCommand> itemCommands) {
 		List<OrderItemCommand> sortedCommands = validateAndSort(idempotencyKey, itemCommands);
+		String requestHash = computeRequestHash(sortedCommands);
 
 		try {
-			return transactionTemplate.execute(status -> createOrderWithPessimisticLock(idempotencyKey, sortedCommands));
+			return transactionTemplate.execute(
+					status -> createOrderWithPessimisticLock(idempotencyKey, requestHash, sortedCommands)
+			);
 		} catch (DataIntegrityViolationException ex) {
 			return orderRepository.findByIdempotencyKeyWithItems(idempotencyKey)
+					.map(existing -> verifyMatchingPayload(existing, requestHash))
 					.orElseThrow(() -> ex);
 		}
 	}
@@ -65,15 +74,19 @@ public class OrderService {
 			throw new IllegalArgumentException("maxRetries must be at least 1");
 		}
 		List<OrderItemCommand> sortedCommands = validateAndSort(idempotencyKey, itemCommands);
+		String requestHash = computeRequestHash(sortedCommands);
 
 		ObjectOptimisticLockingFailureException lastFailure = null;
 		for (int attempt = 1; attempt <= maxRetries; attempt++) {
 			try {
-				return transactionTemplate.execute(status -> createOrderOptimistically(idempotencyKey, sortedCommands));
+				return transactionTemplate.execute(
+						status -> createOrderOptimistically(idempotencyKey, requestHash, sortedCommands)
+				);
 			} catch (ObjectOptimisticLockingFailureException ex) {
 				lastFailure = ex;
 			} catch (DataIntegrityViolationException ex) {
 				return orderRepository.findByIdempotencyKeyWithItems(idempotencyKey)
+						.map(existing -> verifyMatchingPayload(existing, requestHash))
 						.orElseThrow(() -> ex);
 			}
 		}
@@ -82,11 +95,15 @@ public class OrderService {
 
 	public Order createOrderWithAtomicUpdate(String idempotencyKey, List<OrderItemCommand> itemCommands) {
 		List<OrderItemCommand> sortedCommands = validateAndSort(idempotencyKey, itemCommands);
+		String requestHash = computeRequestHash(sortedCommands);
 
 		try {
-			return transactionTemplate.execute(status -> createOrderAtomically(idempotencyKey, sortedCommands));
+			return transactionTemplate.execute(
+					status -> createOrderAtomically(idempotencyKey, requestHash, sortedCommands)
+			);
 		} catch (DataIntegrityViolationException ex) {
 			return orderRepository.findByIdempotencyKeyWithItems(idempotencyKey)
+					.map(existing -> verifyMatchingPayload(existing, requestHash))
 					.orElseThrow(() -> ex);
 		}
 	}
@@ -117,13 +134,37 @@ public class OrderService {
 				.toList();
 	}
 
-	private Order createOrderWithPessimisticLock(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
+	private String computeRequestHash(List<OrderItemCommand> sortedCommands) {
+		String canonicalPayload = sortedCommands.stream()
+				.map(cmd -> cmd.productId() + ":" + cmd.quantity())
+				.collect(Collectors.joining(";"));
+		try {
+			MessageDigest digest = MessageDigest.getInstance("SHA-256");
+			byte[] hashBytes = digest.digest(canonicalPayload.getBytes(StandardCharsets.UTF_8));
+			return HexFormat.of().formatHex(hashBytes);
+		} catch (NoSuchAlgorithmException ex) {
+			throw new IllegalStateException("SHA-256 algorithm not available", ex);
+		}
+	}
+
+	private Order verifyMatchingPayload(Order existingOrder, String expectedRequestHash) {
+		if (!existingOrder.getRequestHash().equals(expectedRequestHash)) {
+			throw new IdempotencyKeyConflictException(existingOrder.getIdempotencyKey());
+		}
+		return existingOrder;
+	}
+
+	private Order createOrderWithPessimisticLock(
+			String idempotencyKey,
+			String requestHash,
+			List<OrderItemCommand> sortedCommands
+	) {
 		Optional<Order> existing = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
 		if (existing.isPresent()) {
-			return existing.get();
+			return verifyMatchingPayload(existing.get(), requestHash);
 		}
 
-		Order order = new Order(idempotencyKey);
+		Order order = new Order(idempotencyKey, requestHash);
 		for (OrderItemCommand command : sortedCommands) {
 			Product product = productRepository.findById(command.productId())
 					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
@@ -133,7 +174,7 @@ public class OrderService {
 			if (stock.getQuantity() < command.quantity()) {
 				Optional<Order> createdConcurrently = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
 				if (createdConcurrently.isPresent()) {
-					return createdConcurrently.get();
+					return verifyMatchingPayload(createdConcurrently.get(), requestHash);
 				}
 				throw new InsufficientStockException(
 						command.productId(),
@@ -151,13 +192,17 @@ public class OrderService {
 		return savedOrder;
 	}
 
-	private Order createOrderOptimistically(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
+	private Order createOrderOptimistically(
+			String idempotencyKey,
+			String requestHash,
+			List<OrderItemCommand> sortedCommands
+	) {
 		Optional<Order> existing = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
 		if (existing.isPresent()) {
-			return existing.get();
+			return verifyMatchingPayload(existing.get(), requestHash);
 		}
 
-		Order order = new Order(idempotencyKey);
+		Order order = new Order(idempotencyKey, requestHash);
 		for (OrderItemCommand command : sortedCommands) {
 			Product product = productRepository.findById(command.productId())
 					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
@@ -167,7 +212,7 @@ public class OrderService {
 			if (stock.getQuantity() < command.quantity()) {
 				Optional<Order> createdConcurrently = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
 				if (createdConcurrently.isPresent()) {
-					return createdConcurrently.get();
+					return verifyMatchingPayload(createdConcurrently.get(), requestHash);
 				}
 				throw new InsufficientStockException(
 						command.productId(),
@@ -185,13 +230,17 @@ public class OrderService {
 		return savedOrder;
 	}
 
-	private Order createOrderAtomically(String idempotencyKey, List<OrderItemCommand> sortedCommands) {
+	private Order createOrderAtomically(
+			String idempotencyKey,
+			String requestHash,
+			List<OrderItemCommand> sortedCommands
+	) {
 		Optional<Order> existing = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
 		if (existing.isPresent()) {
-			return existing.get();
+			return verifyMatchingPayload(existing.get(), requestHash);
 		}
 
-		Order order = new Order(idempotencyKey);
+		Order order = new Order(idempotencyKey, requestHash);
 		for (OrderItemCommand command : sortedCommands) {
 			Product product = productRepository.findById(command.productId())
 					.orElseThrow(() -> new ProductNotFoundException(command.productId()));
@@ -200,7 +249,7 @@ public class OrderService {
 			if (updatedRows == 0) {
 				Optional<Order> createdConcurrently = orderRepository.findByIdempotencyKeyWithItems(idempotencyKey);
 				if (createdConcurrently.isPresent()) {
-					return createdConcurrently.get();
+					return verifyMatchingPayload(createdConcurrently.get(), requestHash);
 				}
 				Stock stock = stockRepository.findById(command.productId())
 						.orElseThrow(() -> new ProductNotFoundException(command.productId()));

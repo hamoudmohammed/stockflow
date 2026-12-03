@@ -15,7 +15,7 @@ class OrderStateMachineTest {
 		Product keyboard = new Product("SKU-1", "Keyboard", new BigDecimal("100.00"));
 		Product mouse = new Product("SKU-2", "Mouse", new BigDecimal("25.50"));
 
-		Order order = new Order("idem-1");
+		Order order = new Order("idem-1", "hash-1");
 		order.addItem(keyboard, 2);
 		order.addItem(mouse, 3);
 
@@ -25,7 +25,7 @@ class OrderStateMachineTest {
 
 	@Test
 	void createdOrderCanBeConfirmedAndThenCancelled() {
-		Order order = new Order("idem-2");
+		Order order = new Order("idem-2", "hash-2");
 
 		order.confirm();
 		assertThat(order.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
@@ -36,7 +36,7 @@ class OrderStateMachineTest {
 
 	@Test
 	void cancelledOrderCannotBeConfirmedOrCancelledAgain() {
-		Order order = new Order("idem-3");
+		Order order = new Order("idem-3", "hash-3");
 		order.cancel();
 
 		assertThatThrownBy(order::confirm)
@@ -47,7 +47,7 @@ class OrderStateMachineTest {
 
 	@Test
 	void confirmedOrderCannotBeConfirmedTwice() {
-		Order order = new Order("idem-4");
+		Order order = new Order("idem-4", "hash-4");
 		order.confirm();
 
 		assertThatThrownBy(order::confirm)

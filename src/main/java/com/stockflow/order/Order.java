@@ -30,6 +30,9 @@ public class Order {
 	@Column(name = "idempotency_key", nullable = false, unique = true, length = 128)
 	private String idempotencyKey;
 
+	@Column(name = "request_hash", nullable = false, updatable = false, length = 64)
+	private String requestHash;
+
 	@Enumerated(EnumType.STRING)
 	@Column(nullable = false, length = 32)
 	private OrderStatus status;
@@ -47,10 +50,14 @@ public class Order {
 		// Required by JPA
 	}
 
-	public Order(String idempotencyKey) {
+	public Order(String idempotencyKey, String requestHash) {
 		this.idempotencyKey = Objects.requireNonNull(idempotencyKey, "idempotencyKey must not be null");
 		if (idempotencyKey.isBlank()) {
 			throw new IllegalArgumentException("idempotencyKey must not be blank");
+		}
+		this.requestHash = Objects.requireNonNull(requestHash, "requestHash must not be null");
+		if (requestHash.isBlank()) {
+			throw new IllegalArgumentException("requestHash must not be blank");
 		}
 		this.status = OrderStatus.CREATED;
 		Instant now = Instant.now();
@@ -85,6 +92,10 @@ public class Order {
 
 	public String getIdempotencyKey() {
 		return idempotencyKey;
+	}
+
+	public String getRequestHash() {
+		return requestHash;
 	}
 
 	public OrderStatus getStatus() {

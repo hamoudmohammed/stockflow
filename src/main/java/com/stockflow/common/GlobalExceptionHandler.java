@@ -1,5 +1,6 @@
 package com.stockflow.common;
 
+import com.stockflow.order.IdempotencyKeyConflictException;
 import com.stockflow.order.InsufficientStockException;
 import com.stockflow.order.InvalidOrderStateTransitionException;
 import com.stockflow.order.OrderNotFoundException;
@@ -50,6 +51,13 @@ public class GlobalExceptionHandler {
 	public ProblemDetail handleInvalidOrderStateTransition(InvalidOrderStateTransitionException ex) {
 		ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
 		problem.setTitle("Invalid Order State Transition");
+		return problem;
+	}
+
+	@ExceptionHandler(IdempotencyKeyConflictException.class)
+	public ProblemDetail handleIdempotencyKeyConflict(IdempotencyKeyConflictException ex) {
+		ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+		problem.setTitle("Idempotency Key Conflict");
 		return problem;
 	}
 

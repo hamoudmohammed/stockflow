@@ -1,0 +1,5 @@
+ALTER TABLE orders
+    ADD COLUMN request_hash VARCHAR(64) NOT NULL DEFAULT '';
+
+ALTER TABLE orders
+    ALTER COLUMN request_hash DROP DEFAULT;

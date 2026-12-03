@@ -155,6 +155,83 @@ class OrderIntegrationTest {
 	}
 
 	@Test
+	void createOrderWithSameIdempotencyKeyAndReorderedItemsIsIdempotent() throws Exception {
+		long p1 = createProductWithStock("ORD-IDEM-ORD-1", "SSD", "120.00", 10);
+		long p2 = createProductWithStock("ORD-IDEM-ORD-2", "RAM", "80.00", 10);
+
+		MvcResult first = mockMvc.perform(post("/orders")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("""
+								{
+									"idempotencyKey": "reordered-key-1",
+									"items": [
+										{ "productId": %d, "quantity": 2 },
+										{ "productId": %d, "quantity": 1 }
+									]
+								}
+								""".formatted(p1, p2)))
+				.andExpect(status().isCreated())
+				.andReturn();
+
+		long firstId = extractId(first);
+
+		mockMvc.perform(post("/orders")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("""
+								{
+									"idempotencyKey": "reordered-key-1",
+									"items": [
+										{ "productId": %d, "quantity": 1 },
+										{ "productId": %d, "quantity": 2 }
+									]
+								}
+								""".formatted(p2, p1)))
+				.andExpect(status().isCreated())
+				.andExpect(jsonPath("$.id").value(firstId));
+
+		mockMvc.perform(get("/stock/{id}", p1))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.quantity").value(8));
+		mockMvc.perform(get("/stock/{id}", p2))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.quantity").value(9));
+	}
+
+	@Test
+	void createOrderWithSameIdempotencyKeyAndDifferentPayloadReturnsConflict() throws Exception {
+		long p1 = createProductWithStock("ORD-IDEM-CONF-1", "GPU", "500.00", 10);
+
+		mockMvc.perform(post("/orders")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("""
+								{
+									"idempotencyKey": "conflict-key-1",
+									"items": [
+										{ "productId": %d, "quantity": 2 }
+									]
+								}
+								""".formatted(p1)))
+				.andExpect(status().isCreated());
+
+		mockMvc.perform(post("/orders")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("""
+								{
+									"idempotencyKey": "conflict-key-1",
+									"items": [
+										{ "productId": %d, "quantity": 5 }
+									]
+								}
+								""".formatted(p1)))
+				.andExpect(status().isConflict())
+				.andExpect(jsonPath("$.title").value("Idempotency Key Conflict"));
+
+		mockMvc.perform(get("/stock/{id}", p1))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.quantity").value(8));
+	}
+
+	@Test
 	void confirmAndCancelOrderTransitionsAndRestoresStockOnce() throws Exception {
 		long p1 = createProductWithStock("ORD-SM-1", "Headset", "90.00", 10);
 

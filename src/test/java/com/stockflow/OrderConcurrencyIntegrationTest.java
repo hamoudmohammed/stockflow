@@ -1,5 +1,6 @@
 package com.stockflow;
 
+import com.stockflow.order.IdempotencyKeyConflictException;
 import com.stockflow.order.InsufficientStockException;
 import com.stockflow.order.InvalidOrderStateTransitionException;
 import com.stockflow.order.Order;
@@ -295,6 +296,61 @@ class OrderConcurrencyIntegrationTest {
 		assertThat(returnedOrderIds).hasSize(1);
 		assertThat(orderRepository.count()).isEqualTo(1);
 		assertThat(stockService.getStock(product.getId()).getQuantity()).isEqualTo(initialStock - orderQuantity);
+	}
+
+	@Test
+	void concurrentSameIdempotencyKeyWithDifferentPayloadsCreatesOneOrderAndRejectsConflicts() throws InterruptedException {
+		int initialStock = 10;
+		int concurrentRequests = 16;
+		String sharedIdempotencyKey = "idem-conflict-concurrent-1";
+
+		Product product = productService.createProduct("IDEM-CONF-SKU-1", "GPU", new BigDecimal("799.99"));
+		stockService.receiveStock(product.getId(), initialStock);
+
+		ExecutorService executor = Executors.newFixedThreadPool(concurrentRequests);
+		CountDownLatch readyLatch = new CountDownLatch(concurrentRequests);
+		CountDownLatch startLatch = new CountDownLatch(1);
+		CountDownLatch doneLatch = new CountDownLatch(concurrentRequests);
+
+		Set<Long> returnedOrderIds = ConcurrentHashMap.newKeySet();
+		AtomicInteger conflicts = new AtomicInteger();
+		AtomicInteger otherFailures = new AtomicInteger();
+
+		for (int i = 0; i < concurrentRequests; i++) {
+			final int quantity = (i % 2 == 0) ? 2 : 3;
+			executor.submit(() -> {
+				readyLatch.countDown();
+				try {
+					startLatch.await();
+					Order order = orderService.createOrder(
+							sharedIdempotencyKey,
+							List.of(new OrderItemCommand(product.getId(), quantity))
+					);
+					returnedOrderIds.add(order.getId());
+				} catch (IdempotencyKeyConflictException e) {
+					conflicts.incrementAndGet();
+				} catch (Exception e) {
+					otherFailures.incrementAndGet();
+					log.warn("Unexpected error during concurrent idempotency conflict test: {}", e.getMessage());
+				} finally {
+					doneLatch.countDown();
+				}
+			});
+		}
+
+		assertThat(readyLatch.await(10, TimeUnit.SECONDS)).isTrue();
+		startLatch.countDown();
+		assertThat(doneLatch.await(30, TimeUnit.SECONDS)).isTrue();
+		executor.shutdownNow();
+
+		assertThat(otherFailures.get()).isZero();
+		assertThat(returnedOrderIds).hasSize(1);
+		assertThat(conflicts.get()).isEqualTo(concurrentRequests / 2);
+		assertThat(orderRepository.count()).isEqualTo(1);
+
+		Order createdOrder = orderService.getOrder(returnedOrderIds.iterator().next());
+		int reservedQuantity = createdOrder.getItems().getFirst().getQuantity();
+		assertThat(stockService.getStock(product.getId()).getQuantity()).isEqualTo(initialStock - reservedQuantity);
 	}
 
 	@Test
